@@ -1,0 +1,17 @@
+{
+  "name": "GSR Vochtsensor Logger",
+  "short_name": "GSR Logger",
+  "description": "BLE datalogger voor ESP32-S3 en Grove GSR v1.2 vochtsensor",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0b1220",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

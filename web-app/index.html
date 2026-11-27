@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="description" content="BLE datalogger voor ESP32-S3 en Grove GSR v1.2 vochtsensor" />
+  <title>GSR Vochtsensor Logger</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">💧</div>
+        <div>
+          <h1>GSR Sensor Logger</h1>
+          <p class="subtitle">ESP32-S3 · BLE</p>
+        </div>
+      </div>
+      <div id="statusBadge" class="badge badge-offline">Niet verbonden</div>
+    </header>
+
+    <div id="bleWarning" class="alert hidden" role="alert">
+      <strong>Web Bluetooth niet beschikbaar.</strong>
+      Open deze pagina in <b>Chrome op Android</b> via <b>HTTPS</b> of <code>localhost</code>.
+      Je kunt wel de <em>Demo-modus</em> gebruiken om de app te testen.
+    </div>
+
+    <!-- Verbinding & Besturing -->
+    <section class="card">
+      <div class="controls-row">
+        <button id="btnConnect" class="btn btn-primary">Verbind via BLE</button>
+        <button id="btnDisconnect" class="btn btn-secondary hidden">Verbreek</button>
+        <button id="btnDemo" class="btn btn-ghost">Demo</button>
+      </div>
+
+      <div class="controls-row secondary-controls">
+        <button id="btnRecord" class="btn btn-record" disabled>
+          <span class="rec-dot"></span> Start opname
+        </button>
+        <label class="interval-control">
+          <span>Interval</span>
+          <select id="intervalSelect">
+            <option value="250">250 ms (4 Hz)</option>
+            <option value="500">500 ms (2 Hz)</option>
+            <option value="1000" selected>1000 ms (1 Hz)</option>
+            <option value="2000">2000 ms (0.5 Hz)</option>
+            <option value="5000">5000 ms</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="session-meta-row">
+        <input
+          id="sessionNameInput"
+          type="text"
+          placeholder="Sessie-naam (optioneel, bv. Meting 1)"
+          maxlength="60"
+        />
+        <span id="recCounter" class="rec-counter">0 metingen</span>
+      </div>
+    </section>
+
+    <!-- Live Waarden -->
+    <section class="metrics-grid" aria-label="Live sensorwaarden">
+      <div class="metric-card accent">
+        <span class="metric-label">Geleidbaarheid</span>
+        <strong id="valUs" class="metric-value">--</strong>
+        <span class="metric-unit">µS</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">Spanning</span>
+        <strong id="valMv" class="metric-value">--</strong>
+        <span class="metric-unit">mV</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">ADC Raw</span>
+        <strong id="valRaw" class="metric-value">--</strong>
+        <span class="metric-unit">/ 4095</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">Weerstand</span>
+        <strong id="valOhm" class="metric-value">--</strong>
+        <span class="metric-unit">kΩ</span>
+      </div>
+    </section>
+
+    <!-- Opvlieger-detectie -->
+    <section class="card hotflash-card">
+      <div class="card-header">
+        <h2>Opvlieger-detectie</h2>
+        <span id="hotflashBadge" class="badge badge-offline">0 gedetecteerd</span>
+      </div>
+      <div class="controls-row secondary-controls">
+        <label class="interval-control">
+          <span>Drempel (30s)</span>
+          <select id="thresholdSelect">
+            <option value="1.0">≥ 1,0 µS</option>
+            <option value="1.5">≥ 1,5 µS</option>
+            <option value="2.0" selected>≥ 2,0 µS (standaard)</option>
+            <option value="3.0">≥ 3,0 µS</option>
+          </select>
+        </label>
+        <button id="btnManualMark" class="btn btn-hotflash" disabled>
+          🔥 Markeer handmatig
+        </button>
+      </div>
+      <div class="hotflash-status-row">
+        <span id="delta30sText">Δ 30s: -- µS</span>
+        <span id="lastHotflashText">Laatste: geen</span>
+      </div>
+      <div id="hotflashEventsList" class="events-chips"></div>
+    </section>
+
+    <!-- Live Grafiek -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Live grafiek</h2>
+        <select id="chartMetricSelect" aria-label="Grafiek grootheid">
+          <option value="us" selected>Geleidbaarheid (µS)</option>
+          <option value="mv">Spanning (mV)</option>
+          <option value="raw">ADC Raw</option>
+        </select>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="liveChart" width="600" height="220"></canvas>
+      </div>
+      <div class="chart-footer">
+        <span id="chartMin">Min: --</span>
+        <span id="chartMax">Max: --</span>
+        <span id="lastUpdate">Laatste update: --</span>
+      </div>
+    </section>
+
+    <!-- Opgeslagen Sessies -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Opgeslagen logs</h2>
+        <button id="btnClearAll" class="btn-link danger">Alles wissen</button>
+      </div>
+      <div id="sessionsList" class="sessions-list">
+        <p class="empty-state">Nog geen opnames opgeslagen op dit toestel.</p>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
