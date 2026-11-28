@@ -30,7 +30,12 @@ vochtsensor/
 ### Batterijvoeding (350 mAh 3.7V LiPo BYT502030 op ESP32-S3-Zero)
 De **ESP32-S3-Zero** heeft **geen ingebouwde LiPo-lader** (alleen `5V`, `GND` en `3V3` pinnen en een on-board `ME6217C33` 3.3V LDO).
 
-- **Veilige aansluiting:** Gebruik een klein extern **TP4056-laadmodule met batterijbeveiliging (DW01A)** voor de 350 mAh LiPo, en sluit de uitgang (`OUT+` / `OUT-`) aan op de **`5V`**- en **`GND`**-pin van de ESP32-S3-Zero (via een schakelaartje of loskoppelen bij USB-C programmeren).
+- **Veilige aansluiting met aan/uit-schakelaar:** Gebruik een extern **TP4056-laadmodule met batterijbeveiliging (DW01A)** voor de 350 mAh LiPo, met een kleine schuifschakelaar in de rode `+`-draad naar de `5V`-pin (zodat verbruik = 0 mA wanneer uit, en je veilig via USB-C kunt flashen of via TP4056 kunt laden):
+  ```text
+  3.7V LiPo (BYT502030) ──► TP4056 (B+ / B-)
+  TP4056 OUT+ ──► [Schakelaar AAN/UIT] ──► ESP32-S3-Zero 5V
+  TP4056 OUT- ───────────────────────────► ESP32-S3-Zero GND
+  ```
 - **Nooit rechtstreeks op `3V3`:** Een volle 3.7V LiPo is **4.2V** en beschadigt de ESP32-S3 direct als je hem op `3V3` zet.
 - **Actieve energiebesparing in de firmware:**
   - **CPU op 80 MHz** (i.p.v. 240 MHz — minimum voor BLE op ESP32-S3).
@@ -68,9 +73,11 @@ pio device monitor
 
 Web Bluetooth werkt in **Chrome op Android** (en Chrome/Edge op desktop) en vereist **HTTPS** of `localhost`.
 
-### Optie A — Online hosten via HTTPS (aanbevolen voor gsm)
-Host de map `web-app/` gratis via **Netlify Drop**, **GitHub Pages**, of **Cloudflare Pages**.
-Open daarna de HTTPS-link in **Chrome op je Android-gsm**:
+### Optie A — Via GitHub Pages (aanbevolen voor gsm)
+De app wordt automatisch gepubliceerd via GitHub Actions (`.github/workflows/deploy-pages.yml`) op:
+**https://schepie.github.io/vochtsensor/**
+
+Open die link in **Chrome op je Android-gsm**:
 1. Tik op **Verbind via BLE** en kies `ESP32-GSR-Sensor`.
 2. Tik op **Start opname** om de metingen lokaal op je gsm (in IndexedDB) op te slaan.
 3. Tik op **Stop opname** en gebruik **Download CSV** of **JSON** om je log te exporteren.
@@ -81,4 +88,24 @@ Open daarna de HTTPS-link in **Chrome op je Android-gsm**:
 cd web-app
 python -m http.server 8080
 ```
-Open daarna `http://localhost:8080` in Chrome of Edge. Zonder ESP32 kun je ook op **Demo** klikken om de grafiek en CSV-export direct uit te proberen.
+Open daarna `http://localhost:8080` in Chrome of Edge. Zonder ESP32 kun je ook op **Demo** klikken om de grafiek, opvlieger-detectie en CSV-export direct uit te proberen.
+
+## 4. Hoe werkt de opvlieger-detectie?
+
+De automatische detectie in de web-app is gebaseerd op het veelgebruikte **Freedman-criterium** uit medisch onderzoek naar opvliegers via huidgeleiding (EDA/GSR):
+
+1. **Meting op de ESP32-S3-Zero (1 Hz):** Elke seconde neemt de ESP32 16 ADC-samples op `GPIO4`, middelt die tegen ruis, en rekent de spanning om naar huidweerstand (`ohm`) en huidgeleiding (`us`, in **µS** / microSiemens). Wanneer je begint te zweten bij een opvlieger, daalt de huidweerstand en stijgt de waarde in **µS**.
+2. **Ruisfilter in de app (3-punts gemiddelde):** De app middelt de laatste 3 metingen (~3 seconden bij 1 Hz) zodat een korte bewegings- of contactpiek geen valse melding geeft.
+3. **Rollend 30-seconden-venster (`Δ 30s`):** De app zoekt continu het minimum binnen de afgelopen **30 seconden** en berekent de stijging ten opzichte van de huidige gefilterde waarde:
+   `Δ 30s = huidige µS − minimum van de afgelopen 30 seconden`
+4. **Trigger-voorwaarden:** Een opvlieger wordt automatisch gemarkeerd (`auto_hotflash`) zodra:
+   - er minstens **3 metingen** beschikbaar zijn,
+   - `Δ 30s` **groter of gelijk is aan de gekozen drempel** (standaard **≥ 2,0 µS**, instelbaar in de app op `1,0`, `1,5`, `2,0` of `3,0 µS`), én
+   - de **cooldown van 3 minuten** (180 s) sinds de vorige automatische detectie verstreken is, zodat één opvlieger niet meerdere keren achter elkaar wordt geteld *(in Demo-modus is de cooldown 25 s)*.
+
+### Weergave & Handmatige markering
+- **Oranje markering** op de grafiek (`🔥` / `auto_hotflash` in CSV): automatisch gedetecteerde opvlieger.
+- **Paarse markering** op de grafiek (`🟣` / `manual_hotflash` in CSV): handmatig gemarkeerd via de knop **🔥 Markeer handmatig** wanneer je zelf een opvlieger voelt.
+- **CSV-kolommen:** `timestamp_iso, adc_raw, voltage_mv, resistance_ohm, conductance_uS, delta_30s_uS, event, esp_uptime_ms`.
+
+> **Tip voor betrouwbare metingen:** Voor langdurige opvliegerdetectie (zeker 's nachts) werken zelfklevende **Ag/AgCl ECG-elektrodes** op het **borstbeen (sternum)** of de **binnenkant van de pols/onderarm** stabieler dan vingerbandjes, omdat vingers sterker reageren op stress en beweging.
