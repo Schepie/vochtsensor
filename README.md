@@ -65,9 +65,26 @@ pio device monitor
 - **Apparaatnaam:** `ESP32-GSR-Sensor`
 - **Service UUID:** `4fafc201-1fb5-459e-8fcc-c5c9c331914b`
 - **Data Characteristic (Read / Notify):** `beb5483e-36e1-4688-b7f5-ea07361b26a8`
-  - Payload (JSON): `{"raw":1620,"mv":1305,"ohm":171401,"us":5.83,"ms":12045}`
+  - Payload (JSON): `{"raw":1620,"mv":1305,"ohm":171401,"us":5.83,"ms":12045,"stored":3600,"tsOk":1}`
 - **Control Characteristic (Read / Write):** `c9a8483e-36e1-4688-b7f5-ea07361b26a9`
-  - Schrijf een getal in ms (`100`–`60000`, standaard `1000`) om de meetfrequentie aan te passen.
+  - Getal in ms (`100`–`60000`, standaard `1000`): meetinterval aanpassen
+  - `TIME:<unix_sec>`: tijd synchroniseren vanaf gsm
+  - `SYNC`: start binaire download van `/gsr_log.bin`
+  - `CLEAR`: wis lokaal Flash-geheugen op de ESP32
+- **Sync Characteristic (Notify):** `d4b9483e-36e1-4688-b7f5-ea07361b26aa`
+  - Streamt opgeslagen 8-byte records (`tsSec`, `raw`, `mv`) met `"GSR1"` header en `"END!"` footer (~49 uur capaciteit in 1,44 MB LittleFS bij 1 Hz).
+- **OTA Characteristic (Write / Notify):** `e5c0483e-36e1-4688-b7f5-ea07361b26ab`
+  - Draadloze firmware-update via BLE (`OTA_BEGIN:<size>`, binaire chunks, `OTA_END`, `OTA_ABORT`).
+
+### Draadloos updaten via BLE (OTA)
+Nadat je **één keer** via USB-C firmware `v1.2.0` (of nieuwer) op de ESP32-S3-Zero hebt geflasht, kun je toekomstige updates draadloos uitvoeren:
+1. Compileer de nieuwe firmware met `pio run -d firmware` — het bestand staat in `firmware/.pio/build/esp32-s3-zero/firmware.bin`.
+2. Verbind met de ESP32 in de web-app, kies `firmware.bin` onder **Firmware Update (BLE OTA)** en tik op **Update firmware via BLE**.
+3. Eventuele niet-weggeschreven RAM-metingen worden automatisch eerst in Flash bewaard; na verificatie herstart de ESP32 in de nieuwe firmware (~45–75 seconden).
+
+### Offline nacht-logging op de ESP32-S3-Zero
+1. **Voor het slapengaan:** Zet de ESP32 aan, verbind kort via BLE (de app stuurt automatisch de huidige tijd door) en tik eventueel op **Wis ESP32** voor een schone start. Daarna mag je je gsm gewoon uitzetten of wegleggen — de ESP32 logt continu **1× per seconde** in RAM en schrijft elke minuut naar Flash (`LittleFS`).
+2. **In de ochtend:** Open de web-app, klik op **Verbind via BLE** en tik onder **ESP32 Offline Geheugen** op **Download van ESP32**. Een hele nacht van 8 uur (~230 KB) is binnen ~15–25 seconden overgezet, wordt automatisch geanalyseerd op opvliegers en opgeslagen onder **Opgeslagen logs** (met CSV/JSON-export).
 
 ## 3. Web-app / PWA gebruiken op je gsm
 

@@ -4,6 +4,8 @@
 const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 const DATA_CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
 const CTRL_CHAR_UUID = "c9a8483e-36e1-4688-b7f5-ea07361b26a9";
+const SYNC_CHAR_UUID = "d4b9483e-36e1-4688-b7f5-ea07361b26aa";
+const OTA_CHAR_UUID  = "e5c0483e-36e1-4688-b7f5-ea07361b26ab";
 
 const MAX_CHART_POINTS = 90;
 const HOTFLASH_WINDOW_MS = 30000;      // Freedman-criterium: stijging binnen 30 s
@@ -81,6 +83,8 @@ async function clearAllSessions() {
 let bleDevice = null;
 let dataChar = null;
 let ctrlChar = null;
+let syncChar = null;
+let otaChar = null;
 let demoTimer = null;
 let wakeLock = null;
 
@@ -94,6 +98,18 @@ let lastAutoHotflashTs = 0;
 let liveHotflashEvents = []; // { ts, type: 'auto_hotflash'|'manual_hotflash', delta }
 let pendingManualMark = false;
 
+// ESP32 Offline Sync state
+let isSyncing = false;
+let syncExpectedCount = 0;
+let syncEspUptimeSec = 0;
+let syncReceiveStartMs = 0;
+let syncRawRecords = [];
+
+// BLE OTA state
+let isOtaRunning = false;
+let otaAbortFlag = false;
+let otaStatusResolver = null;
+
 // DOM referenties
 const statusBadge = document.getElementById("statusBadge");
 const bleWarning = document.getElementById("bleWarning");
@@ -104,6 +120,15 @@ const btnRecord = document.getElementById("btnRecord");
 const intervalSelect = document.getElementById("intervalSelect");
 const sessionNameInput = document.getElementById("sessionNameInput");
 const recCounter = document.getElementById("recCounter");
+
+const espStoredBadge = document.getElementById("espStoredBadge");
+const espStoredDuration = document.getElementById("espStoredDuration");
+const espTimeStatus = document.getElementById("espTimeStatus");
+const syncProgressWrap = document.getElementById("syncProgressWrap");
+const syncProgressBar = document.getElementById("syncProgressBar");
+const syncStatusText = document.getElementById("syncStatusText");
+const btnSyncEsp = document.getElementById("btnSyncEsp");
+const btnClearEsp = document.getElementById("btnClearEsp");
 
 const valUs = document.getElementById("valUs");
 const valMv = document.getElementById("valMv");
@@ -126,6 +151,14 @@ const lastUpdate = document.getElementById("lastUpdate");
 const sessionsList = document.getElementById("sessionsList");
 const btnClearAll = document.getElementById("btnClearAll");
 
+const fwVersionBadge = document.getElementById("fwVersionBadge");
+const otaFileInput = document.getElementById("otaFileInput");
+const otaProgressWrap = document.getElementById("otaProgressWrap");
+const otaProgressBar = document.getElementById("otaProgressBar");
+const otaStatusText = document.getElementById("otaStatusText");
+const btnStartOta = document.getElementById("btnStartOta");
+const btnAbortOta = document.getElementById("btnAbortOta");
+
 // ============================================================================
 // UI helpers
 // ============================================================================
@@ -138,6 +171,9 @@ function setConnectionState(mode) {
     btnDemo.classList.add("hidden");
     btnRecord.disabled = false;
     btnManualMark.disabled = false;
+    btnSyncEsp.disabled = !syncChar;
+    btnClearEsp.disabled = !ctrlChar;
+    updateOtaButtonState();
   } else if (mode === "demo") {
     statusBadge.textContent = "Demo-modus";
     statusBadge.className = "badge badge-demo";
@@ -146,6 +182,9 @@ function setConnectionState(mode) {
     btnDemo.classList.add("hidden");
     btnRecord.disabled = false;
     btnManualMark.disabled = false;
+    btnSyncEsp.disabled = true;
+    btnClearEsp.disabled = true;
+    btnStartOta.disabled = true;
   } else {
     statusBadge.textContent = "Niet verbonden";
     statusBadge.className = "badge badge-offline";
@@ -154,7 +193,21 @@ function setConnectionState(mode) {
     btnDemo.classList.remove("hidden");
     btnRecord.disabled = true;
     btnManualMark.disabled = true;
+    btnSyncEsp.disabled = true;
+    btnClearEsp.disabled = true;
+    btnStartOta.disabled = true;
+    espStoredBadge.textContent = "-- metingen";
+    espStoredBadge.className = "badge badge-offline";
+    espStoredDuration.textContent = "Verbind via BLE om opgeslagen nacht-logs op te halen";
+    espTimeStatus.textContent = "";
+    fwVersionBadge.textContent = "v--";
+    fwVersionBadge.className = "badge badge-offline";
   }
+}
+
+function updateOtaButtonState() {
+  const hasFile = otaFileInput.files && otaFileInput.files.length > 0;
+  btnStartOta.disabled = !otaChar || !hasFile || isOtaRunning || isSyncing;
 }
 
 function resetHotflashDetector() {
@@ -216,8 +269,14 @@ async function releaseWakeLock() {
 }
 
 // ============================================================================
-// BLE Connect / Disconnect
+// BLE Connect / Disconnect & Commands
 // ============================================================================
+async function sendCtrlCommand(cmd) {
+  if (!ctrlChar) return;
+  const encoder = new TextEncoder();
+  await ctrlChar.writeValue(encoder.encode(String(cmd)));
+}
+
 async function connectBle() {
   if (!navigator.bluetooth) {
     bleWarning.classList.remove("hidden");
@@ -240,12 +299,31 @@ async function connectBle() {
 
     dataChar = await service.getCharacteristic(DATA_CHAR_UUID);
     ctrlChar = await service.getCharacteristic(CTRL_CHAR_UUID);
+    try {
+      syncChar = await service.getCharacteristic(SYNC_CHAR_UUID);
+      await syncChar.startNotifications();
+      syncChar.addEventListener("characteristicvaluechanged", onBleSyncData);
+    } catch {
+      syncChar = null;
+    }
+
+    try {
+      otaChar = await service.getCharacteristic(OTA_CHAR_UUID);
+      await otaChar.startNotifications();
+      otaChar.addEventListener("characteristicvaluechanged", onBleOtaStatus);
+    } catch {
+      otaChar = null;
+    }
 
     await dataChar.startNotifications();
     dataChar.addEventListener("characteristicvaluechanged", onBleData);
 
+    // Synchroniseer actuele tijd naar de ESP32 voor nauwkeurige nacht-timestamps
+    const unixSec = Math.floor(Date.now() / 1000);
+    await sendCtrlCommand(`TIME:${unixSec}`).catch(console.warn);
+
     // Stuur huidig gekozen interval door
-    await sendIntervalToEsp(intervalSelect.value);
+    await sendCtrlCommand(intervalSelect.value).catch(console.warn);
 
     resetHotflashDetector();
     setConnectionState("ble");
@@ -257,16 +335,6 @@ async function connectBle() {
   } finally {
     btnConnect.disabled = false;
     btnConnect.textContent = "Verbind via BLE";
-  }
-}
-
-async function sendIntervalToEsp(msString) {
-  if (!ctrlChar) return;
-  try {
-    const encoder = new TextEncoder();
-    await ctrlChar.writeValue(encoder.encode(String(msString)));
-  } catch (err) {
-    console.warn("Interval aanpassen mislukt:", err);
   }
 }
 
@@ -285,8 +353,25 @@ async function onBleDisconnected() {
   if (isRecording) {
     await stopRecording();
   }
+  if (isSyncing) {
+    isSyncing = false;
+    syncStatusText.textContent = "BLE verbinding verbroken tijdens download.";
+    await releaseWakeLock();
+  }
+  if (isOtaRunning) {
+    otaAbortFlag = true;
+    isOtaRunning = false;
+    btnAbortOta.classList.add("hidden");
+    if (otaStatusResolver) {
+      otaStatusResolver("DISCONNECTED");
+      otaStatusResolver = null;
+    }
+    await releaseWakeLock();
+  }
   dataChar = null;
   ctrlChar = null;
+  syncChar = null;
+  otaChar = null;
   bleDevice = null;
   setConnectionState("offline");
 }
@@ -308,6 +393,207 @@ async function disconnect() {
 }
 
 // ============================================================================
+// ESP32 Offline Flash Sync (binary download over SYNC_CHAR_UUID)
+// ============================================================================
+function computeGsrFromRaw(raw) {
+  if (raw < 2040) {
+    const resistance = ((4096 + 2 * raw) * 10000) / (2048 - raw);
+    return {
+      ohm: Math.round(resistance),
+      us: resistance > 0 ? Number((1000000 / resistance).toFixed(2)) : 0,
+    };
+  }
+  return { ohm: null, us: 0 };
+}
+
+function analyzeBatchHotflashes(samples, threshold) {
+  const windowHistory = [];
+  let lastAutoTs = 0;
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    // 3-punts moving average
+    const startIdx = Math.max(0, i - 2);
+    let sum = 0;
+    for (let j = startIdx; j <= i; j++) sum += samples[j].us;
+    const smoothedUs = sum / (i - startIdx + 1);
+
+    windowHistory.push({ ts: s.ts, us: smoothedUs });
+    const cutoff = s.ts - HOTFLASH_WINDOW_MS;
+    while (windowHistory.length > 0 && windowHistory[0].ts < cutoff) {
+      windowHistory.shift();
+    }
+
+    let minVal = smoothedUs;
+    for (const pt of windowHistory) {
+      if (pt.us < minVal) minVal = pt.us;
+    }
+
+    const delta30s = Math.max(0, smoothedUs - minVal);
+    s.delta30s = Number(delta30s.toFixed(2));
+    s.event = "";
+
+    if (
+      windowHistory.length >= 3 &&
+      delta30s >= threshold &&
+      s.ts - lastAutoTs >= HOTFLASH_LOCKOUT_BLE_MS
+    ) {
+      lastAutoTs = s.ts;
+      s.event = "auto_hotflash";
+    }
+  }
+}
+
+async function startEspSync() {
+  if (!ctrlChar || !syncChar || isSyncing) return;
+
+  isSyncing = true;
+  syncExpectedCount = 0;
+  syncEspUptimeSec = 0;
+  syncReceiveStartMs = Date.now();
+  syncRawRecords = [];
+
+  btnSyncEsp.disabled = true;
+  btnClearEsp.disabled = true;
+  syncProgressWrap.classList.remove("hidden");
+  syncProgressBar.style.width = "0%";
+  syncStatusText.classList.remove("hidden");
+  syncStatusText.textContent = "Sync starten op ESP32...";
+
+  await requestWakeLock();
+  try {
+    await sendCtrlCommand("SYNC");
+  } catch (err) {
+    isSyncing = false;
+    btnSyncEsp.disabled = false;
+    btnClearEsp.disabled = false;
+    syncStatusText.textContent = "Sync starten mislukt: " + err.message;
+    await releaseWakeLock();
+  }
+}
+
+async function finalizeEspSync() {
+  isSyncing = false;
+  await releaseWakeLock();
+  btnSyncEsp.disabled = !syncChar;
+  btnClearEsp.disabled = !ctrlChar;
+
+  if (syncRawRecords.length === 0) {
+    syncProgressBar.style.width = "100%";
+    syncStatusText.textContent = "Geen opgeslagen metingen op de ESP32.";
+    return;
+  }
+
+  const nowMs = Date.now();
+  const samples = syncRawRecords.map((rec) => {
+    // Als tsSec >= 1.7e9 is het een echte Unix epoch; anders herleiden we t.o.v. ESP uptime
+    const tsMs =
+      rec.tsSec >= 1700000000
+        ? rec.tsSec * 1000
+        : nowMs - Math.max(0, syncEspUptimeSec - rec.tsSec) * 1000;
+    const { ohm, us } = computeGsrFromRaw(rec.raw);
+    return {
+      ts: tsMs,
+      raw: rec.raw,
+      mv: rec.mv,
+      ohm,
+      us,
+      ms: rec.tsSec * 1000,
+      delta30s: 0,
+      event: "",
+    };
+  });
+
+  // Draai opvlieger-detectie over de hele gedownloade nacht-sessie
+  const threshold = Number(thresholdSelect.value) || 2.0;
+  analyzeBatchHotflashes(samples, threshold);
+
+  const startedAt = samples[0].ts;
+  const endedAt = samples[samples.length - 1].ts;
+  const customName = sessionNameInput.value.trim();
+  const session = {
+    id: "sync_" + Date.now(),
+    name: customName || `ESP32 Sync ${new Date(startedAt).toLocaleString("nl-NL")}`,
+    startedAt,
+    endedAt,
+    samples,
+  };
+
+  await saveSession(session);
+  await renderSessions();
+
+  const flashes = samples.filter((s) => s.event).length;
+  const elapsedSec = Math.max(1, Math.round((Date.now() - syncReceiveStartMs) / 1000));
+  syncProgressBar.style.width = "100%";
+  syncStatusText.textContent = `Klaar! ${samples.length} metingen opgeslagen (${flashes} opvliegers) in ${elapsedSec}s.`;
+}
+
+function onBleSyncData(event) {
+  const view = event.target.value;
+  if (!view || view.byteLength < 4) return;
+
+  // Check magic "GSR1" header (12 bytes)
+  if (
+    view.byteLength === 12 &&
+    view.getUint8(0) === 0x47 &&
+    view.getUint8(1) === 0x53 &&
+    view.getUint8(2) === 0x52 &&
+    view.getUint8(3) === 0x31
+  ) {
+    syncExpectedCount = view.getUint32(4, true);
+    syncEspUptimeSec = view.getUint32(8, true);
+    syncRawRecords = [];
+    syncStatusText.textContent = `Downloaden: 0 / ${syncExpectedCount} metingen...`;
+    return;
+  }
+
+  // Check magic "END!" footer (4 bytes)
+  if (
+    view.byteLength === 4 &&
+    view.getUint8(0) === 0x45 &&
+    view.getUint8(1) === 0x4e &&
+    view.getUint8(2) === 0x44 &&
+    view.getUint8(3) === 0x21
+  ) {
+    finalizeEspSync().catch(console.error);
+    return;
+  }
+
+  // Data pakket: reeks van 8-byte LogRecords (tsSec, raw, mv)
+  const recordCount = Math.floor(view.byteLength / 8);
+  for (let i = 0; i < recordCount; i++) {
+    const offset = i * 8;
+    syncRawRecords.push({
+      tsSec: view.getUint32(offset, true),
+      raw: view.getUint16(offset + 4, true),
+      mv: view.getUint16(offset + 6, true),
+    });
+  }
+
+  if (syncExpectedCount > 0) {
+    const pct = Math.min(100, Math.round((syncRawRecords.length / syncExpectedCount) * 100));
+    syncProgressBar.style.width = `${pct}%`;
+    syncStatusText.textContent = `Downloaden: ${syncRawRecords.length} / ${syncExpectedCount} metingen (${pct}%)`;
+  }
+}
+
+async function clearEspMemory() {
+  if (!ctrlChar || isSyncing) return;
+  if (!confirm("Alle opgeslagen metingen op de ESP32-S3 wissen? Zorg dat je ze eerst gedownload hebt.")) {
+    return;
+  }
+  try {
+    await sendCtrlCommand("CLEAR");
+    espStoredBadge.textContent = "0 metingen";
+    syncStatusText.classList.remove("hidden");
+    syncStatusText.textContent = "ESP32 Flash-geheugen gewist.";
+    syncProgressWrap.classList.add("hidden");
+  } catch (err) {
+    alert("Wissen mislukt: " + err.message);
+  }
+}
+
+// ============================================================================
 // Demo-modus (simulatie met realistische opvlieger-piek elke ~25s)
 // ============================================================================
 function startDemo() {
@@ -319,7 +605,6 @@ function startDemo() {
 
   const emitSample = () => {
     step += 1;
-    // Basisgeleidbaarheid rond ~4.5 uS met elke 28 stappen een gesimuleerde opvlieger (+3.2 uS)
     const phase = step % 28;
     let flashBoost = 0;
     if (phase >= 8 && phase <= 16) {
@@ -330,7 +615,6 @@ function startDemo() {
 
     const us = Math.max(0.5, Number((4.4 + flashBoost + (Math.random() - 0.5) * 0.18).toFixed(2)));
     const ohm = Math.round(1000000 / us);
-    // Benaderende raw ADC-waarde terugrekenen voor consistente weergave
     const raw = Math.max(200, Math.min(2000, Math.round((2048 * ohm - 40960000) / (ohm + 20000))));
     const mv = Math.round((raw / 4095) * 3300);
     handleReading({ raw, mv, ohm, us, ms: Math.round(performance.now()) });
@@ -344,7 +628,6 @@ function startDemo() {
 // Opvlieger-detectie (Freedman-criterium: Δ >= drempel binnen 30s)
 // ============================================================================
 function evaluateHotflash(sample) {
-  // 3-punts moving average om enkele ADC-ruispieken uit te filteren
   const recentRaw = chartBuffer.slice(-2).map((s) => s.us);
   recentRaw.push(sample.us);
   const smoothedUs = recentRaw.reduce((a, b) => a + b, 0) / recentRaw.length;
@@ -405,6 +688,21 @@ function handleReading(data) {
     event: "",
   };
 
+  // Update ESP32 Flash geheugen status indien meegestuurd
+  if (typeof data.stored === "number") {
+    const stored = data.stored;
+    espStoredBadge.textContent = `${stored.toLocaleString("nl-NL")} metingen`;
+    espStoredBadge.className = stored > 0 ? "badge badge-online" : "badge badge-offline";
+    const intervalSec = (Number(intervalSelect.value) || 1000) / 1000;
+    espStoredDuration.textContent = `Geschatte duur: ${formatDuration(stored * intervalSec * 1000)}`;
+    espTimeStatus.textContent = data.tsOk ? "Tijd gesynchroniseerd" : "Uptime-tijd";
+  }
+
+  if (typeof data.fw === "string" && data.fw) {
+    fwVersionBadge.textContent = `v${data.fw}`;
+    fwVersionBadge.className = "badge badge-online";
+  }
+
   const detection = evaluateHotflash(sample);
   sample.delta30s = detection.delta30s;
   sample.event = detection.event;
@@ -429,7 +727,6 @@ function handleReading(data) {
     activeSession.endedAt = sample.ts;
     recCounter.textContent = `${activeSession.samples.length} metingen`;
 
-    // Elke 5 metingen (of direct bij opvlieger-event) naar IndexedDB schrijven
     if (sample.event || activeSession.samples.length % 5 === 0) {
       saveSession(activeSession).catch(console.error);
     }
@@ -583,8 +880,10 @@ async function stopRecording() {
 // ============================================================================
 function formatDuration(ms) {
   const totalSec = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(totalSec / 60);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
+  if (h > 0) return `${h}u ${m}m`;
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 }
 
@@ -674,11 +973,132 @@ async function renderSessions() {
 }
 
 // ============================================================================
+// BLE OTA Firmware Update
+// ============================================================================
+function onBleOtaStatus(event) {
+  const msg = new TextDecoder("utf-8").decode(event.target.value).trim();
+  if (otaStatusResolver) {
+    const resolve = otaStatusResolver;
+    otaStatusResolver = null;
+    resolve(msg);
+  }
+}
+
+function waitForOtaStatus(timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      otaStatusResolver = null;
+      reject(new Error("Time-out bij wachten op ESP32 OTA-bevestiging"));
+    }, timeoutMs);
+    otaStatusResolver = (msg) => {
+      clearTimeout(timer);
+      resolve(msg);
+    };
+  });
+}
+
+async function startBleOta() {
+  if (!ctrlChar || !otaChar || isOtaRunning || isSyncing) return;
+  const file = otaFileInput.files && otaFileInput.files[0];
+  if (!file) return;
+
+  if (!confirm(`Firmware "${file.name}" (${Math.round(file.size / 1024)} KB) via BLE op de ESP32 flashen?`)) {
+    return;
+  }
+
+  isOtaRunning = true;
+  otaAbortFlag = false;
+  updateOtaButtonState();
+  btnSyncEsp.disabled = true;
+  btnClearEsp.disabled = true;
+  btnAbortOta.classList.remove("hidden");
+  otaProgressWrap.classList.remove("hidden");
+  otaProgressBar.style.width = "0%";
+  otaStatusText.classList.remove("hidden");
+  otaStatusText.textContent = "ESP32 OTA-partitie voorbereiden...";
+
+  await requestWakeLock();
+  const startTime = Date.now();
+
+  try {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+
+    // 1. Start OTA op ESP32 en wacht op "OK"
+    const beginPromise = waitForOtaStatus(20000);
+    await sendCtrlCommand(`OTA_BEGIN:${bytes.length}`);
+    const beginResp = await beginPromise;
+    if (beginResp !== "OK") {
+      throw new Error(`ESP32 weigerde OTA (${beginResp})`);
+    }
+
+    // 2. Verstuur firmware in chunks (probeer 200 bytes; val terug op 20 bytes bij korte MTU)
+    let chunkSize = 200;
+    let offset = 0;
+    const totalKb = Math.round(bytes.length / 1024);
+
+    while (offset < bytes.length) {
+      if (otaAbortFlag) {
+        await sendCtrlCommand("OTA_ABORT").catch(() => {});
+        throw new Error("Geannuleerd door gebruiker");
+      }
+
+      const slice = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
+      try {
+        await otaChar.writeValueWithResponse(slice);
+      } catch (err) {
+        if (offset === 0 && chunkSize > 20) {
+          chunkSize = 20;
+          continue;
+        }
+        throw err;
+      }
+
+      offset += slice.length;
+      const pct = Math.min(100, Math.round((offset / bytes.length) * 100));
+      otaProgressBar.style.width = `${pct}%`;
+      otaStatusText.textContent = `Uploaden: ${Math.round(offset / 1024)} / ${totalKb} KB (${pct}%)`;
+    }
+
+    // 3. Afronden en herstarten
+    otaStatusText.textContent = "Firmware verifiëren op ESP32...";
+    const endPromise = waitForOtaStatus(15000);
+    await sendCtrlCommand("OTA_END");
+    const endResp = await endPromise;
+    if (endResp !== "DONE") {
+      throw new Error(`Verificatie mislukt (${endResp})`);
+    }
+
+    const sec = Math.max(1, Math.round((Date.now() - startTime) / 1000));
+    otaProgressBar.style.width = "100%";
+    otaStatusText.textContent = `Update geslaagd in ${sec}s! De ESP32 herstart nu — verbind over enkele seconden opnieuw.`;
+  } catch (err) {
+    otaStatusText.textContent = `OTA mislukt: ${err.message}`;
+  } finally {
+    isOtaRunning = false;
+    btnAbortOta.classList.add("hidden");
+    await releaseWakeLock();
+    if (bleDevice && bleDevice.gatt.connected) {
+      btnSyncEsp.disabled = !syncChar;
+      btnClearEsp.disabled = !ctrlChar;
+      updateOtaButtonState();
+    }
+  }
+}
+
+// ============================================================================
 // Event listeners & Initialisatie
 // ============================================================================
 btnConnect.addEventListener("click", connectBle);
 btnDisconnect.addEventListener("click", disconnect);
 btnDemo.addEventListener("click", startDemo);
+btnSyncEsp.addEventListener("click", startEspSync);
+btnClearEsp.addEventListener("click", clearEspMemory);
+otaFileInput.addEventListener("change", updateOtaButtonState);
+btnStartOta.addEventListener("click", startBleOta);
+btnAbortOta.addEventListener("click", () => {
+  otaAbortFlag = true;
+});
 
 btnManualMark.addEventListener("click", () => {
   pendingManualMark = true;
@@ -698,7 +1118,7 @@ intervalSelect.addEventListener("change", () => {
     demoTimer = null;
     startDemo();
   } else {
-    sendIntervalToEsp(intervalSelect.value);
+    sendCtrlCommand(intervalSelect.value).catch(console.warn);
   }
 });
 
@@ -718,8 +1138,14 @@ if (!navigator.bluetooth) {
   bleWarning.classList.remove("hidden");
 }
 
-// Registreer Service Worker voor PWA offline ondersteuning
+// Registreer Service Worker voor PWA offline ondersteuning + automatische updates
 if ("serviceWorker" in navigator) {
+  let refreshing = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (refreshing || isRecording || isSyncing || isOtaRunning) return;
+    refreshing = true;
+    window.location.reload();
+  });
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
 

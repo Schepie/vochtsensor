@@ -64,6 +64,26 @@
       </div>
     </section>
 
+    <!-- ESP32 Offline Flash Geheugen -->
+    <section class="card">
+      <div class="card-header">
+        <h2>ESP32 Offline Geheugen</h2>
+        <span id="espStoredBadge" class="badge badge-offline">-- metingen</span>
+      </div>
+      <div class="hotflash-status-row">
+        <span id="espStoredDuration">Verbind via BLE om opgeslagen nacht-logs op te halen</span>
+        <span id="espTimeStatus"></span>
+      </div>
+      <div id="syncProgressWrap" class="progress-wrap hidden">
+        <div id="syncProgressBar" class="progress-bar" style="width: 0%"></div>
+      </div>
+      <div id="syncStatusText" class="sync-status hidden"></div>
+      <div class="controls-row">
+        <button id="btnSyncEsp" class="btn btn-primary" disabled>Download van ESP32</button>
+        <button id="btnClearEsp" class="btn btn-secondary" disabled>Wis ESP32</button>
+      </div>
+    </section>
+
     <!-- Live Waarden -->
     <section class="metrics-grid" aria-label="Live sensorwaarden">
       <div class="metric-card accent">
@@ -143,6 +163,28 @@
       </div>
       <div id="sessionsList" class="sessions-list">
         <p class="empty-state">Nog geen opnames opgeslagen op dit toestel.</p>
+      </div>
+    </section>
+
+    <!-- Firmware Update (BLE OTA) -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Firmware Update (BLE OTA)</h2>
+        <span id="fwVersionBadge" class="badge badge-offline">v--</span>
+      </div>
+      <p class="subtitle">
+        Kies <code>firmware.bin</code> om de ESP32-S3-Zero draadloos via Bluetooth bij te werken.
+      </p>
+      <div class="controls-row">
+        <input id="otaFileInput" type="file" accept=".bin" class="file-input" />
+      </div>
+      <div id="otaProgressWrap" class="progress-wrap hidden">
+        <div id="otaProgressBar" class="progress-bar" style="width: 0%"></div>
+      </div>
+      <div id="otaStatusText" class="sync-status hidden"></div>
+      <div class="controls-row">
+        <button id="btnStartOta" class="btn btn-primary" disabled>Update firmware via BLE</button>
+        <button id="btnAbortOta" class="btn btn-secondary hidden">Annuleer</button>
       </div>
     </section>
   </div>
