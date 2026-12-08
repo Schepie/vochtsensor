@@ -151,6 +151,19 @@ const lastUpdate = document.getElementById("lastUpdate");
 const sessionsList = document.getElementById("sessionsList");
 const btnClearAll = document.getElementById("btnClearAll");
 
+const sessionViewerCard = document.getElementById("sessionViewerCard");
+const viewerTitle = document.getElementById("viewerTitle");
+const viewerSummary = document.getElementById("viewerSummary");
+const viewerMetricSelect = document.getElementById("viewerMetricSelect");
+const viewerChart = document.getElementById("viewerChart");
+const viewerTimeStart = document.getElementById("viewerTimeStart");
+const viewerTimeMid = document.getElementById("viewerTimeMid");
+const viewerTimeEnd = document.getElementById("viewerTimeEnd");
+const viewerEventsList = document.getElementById("viewerEventsList");
+const btnCloseViewer = document.getElementById("btnCloseViewer");
+
+let viewedSession = null;
+
 const fwVersionBadge = document.getElementById("fwVersionBadge");
 const otaFileInput = document.getElementById("otaFileInput");
 const otaProgressWrap = document.getElementById("otaProgressWrap");
@@ -521,6 +534,7 @@ async function finalizeEspSync() {
 
   await saveSession(session);
   await renderSessions();
+  openSessionViewer(session);
 
   const flashes = samples.filter((s) => s.event).length;
   const elapsedSec = Math.max(1, Math.round((Date.now() - syncReceiveStartMs) / 1000));
@@ -952,23 +966,196 @@ async function renderSessions() {
         </div>
       </div>
       <div class="session-actions">
-        <button class="btn-small primary" data-action="csv">Download CSV</button>
+        <button class="btn-small primary" data-action="view">Bekijk</button>
+        <button class="btn-small" data-action="csv">Download CSV</button>
         <button class="btn-small" data-action="json">JSON</button>
         <button class="btn-small danger" data-action="delete">Verwijder</button>
       </div>
     `;
     el.querySelector(".session-title").textContent = session.name;
 
+    el.querySelector('[data-action="view"]').addEventListener("click", () => openSessionViewer(session));
     el.querySelector('[data-action="csv"]').addEventListener("click", () => exportCsv(session));
     el.querySelector('[data-action="json"]').addEventListener("click", () => exportJson(session));
     el.querySelector('[data-action="delete"]').addEventListener("click", async () => {
       if (confirm(`Sessie "${session.name}" verwijderen?`)) {
+        if (viewedSession && viewedSession.id === session.id) {
+          closeSessionViewer();
+        }
         await deleteSession(session.id);
         await renderSessions();
       }
     });
 
     sessionsList.appendChild(el);
+  }
+}
+
+// ============================================================================
+// Sessie-viewer (bekijk opgeslagen sessie + grafiek + opvliegers in de app)
+// ============================================================================
+function openSessionViewer(session) {
+  viewedSession = session;
+  sessionViewerCard.classList.remove("hidden");
+  viewerTitle.textContent = session.name;
+
+  const samples = session.samples || [];
+  const count = samples.length;
+  const duration = formatDuration((session.endedAt || session.startedAt) - session.startedAt);
+  const usValues = samples.map((s) => s.us);
+  const minUs = count > 0 ? Math.min(...usValues).toFixed(2) : "0.00";
+  const maxUs = count > 0 ? Math.max(...usValues).toFixed(2) : "0.00";
+  const avgUs = count > 0 ? (usValues.reduce((a, b) => a + b, 0) / count).toFixed(2) : "0.00";
+  const events = samples.filter((s) => s.event);
+
+  viewerSummary.innerHTML =
+    `<span>${count.toLocaleString("nl-NL")} metingen · ${duration}</span>` +
+    `<span>Min ${minUs} · Gem ${avgUs} · Max ${maxUs} µS · 🔥 ${events.length}</span>`;
+
+  if (count > 0) {
+    const startTs = samples[0].ts;
+    const endTs = samples[count - 1].ts;
+    const midTs = Math.round((startTs + endTs) / 2);
+    viewerTimeStart.textContent = new Date(startTs).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
+    viewerTimeMid.textContent = new Date(midTs).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
+    viewerTimeEnd.textContent = new Date(endTs).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
+  } else {
+    viewerTimeStart.textContent = "--";
+    viewerTimeMid.textContent = "--";
+    viewerTimeEnd.textContent = "--";
+  }
+
+  viewerEventsList.innerHTML = "";
+  if (events.length === 0) {
+    viewerEventsList.innerHTML = '<span class="metric-label">Geen opvliegers gedetecteerd in deze sessie.</span>';
+  } else {
+    for (const ev of events) {
+      const chip = document.createElement("span");
+      chip.className = ev.event === "manual_hotflash" ? "event-chip manual" : "event-chip";
+      const t = new Date(ev.ts).toLocaleTimeString("nl-NL");
+      chip.textContent =
+        ev.event === "manual_hotflash"
+          ? `🟣 ${t} (handmatig)`
+          : `🔥 ${t} (+${Number(ev.delta30s ?? 0).toFixed(2)} µS)`;
+      viewerEventsList.appendChild(chip);
+    }
+  }
+
+  drawViewerChart();
+  sessionViewerCard.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function closeSessionViewer() {
+  viewedSession = null;
+  sessionViewerCard.classList.add("hidden");
+}
+
+function drawViewerChart() {
+  if (!viewedSession) return;
+  const samples = viewedSession.samples || [];
+  const ctx = viewerChart.getContext("2d");
+  const dpr = window.devicePixelRatio || 1;
+  const width = viewerChart.clientWidth || 600;
+  const height = viewerChart.clientHeight || 190;
+
+  if (viewerChart.width !== Math.round(width * dpr) || viewerChart.height !== Math.round(height * dpr)) {
+    viewerChart.width = Math.round(width * dpr);
+    viewerChart.height = Math.round(height * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  if (samples.length === 0) return;
+
+  const metric = viewerMetricSelect.value;
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i][metric];
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+  }
+  const pad = (maxVal - minVal) * 0.12 || 1;
+  const yMin = Math.max(0, minVal - pad);
+  const yMax = maxVal + pad;
+
+  // Rasterlijnen
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.15)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) {
+    const y = (height / 4) * i;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(width, y);
+    ctx.stroke();
+  }
+
+  const padX = 10;
+  const padY = 14;
+  const plotW = width - padX * 2;
+  const plotH = height - padY * 2;
+
+  // Downsample voor vlotte weergave bij lange sessies (bv. 28.800 punten over 8 uur)
+  const maxPoints = Math.max(200, Math.round(plotW));
+  const step = Math.max(1, Math.floor(samples.length / maxPoints));
+
+  const getX = (idx) =>
+    padX + (samples.length === 1 ? plotW : (idx / (samples.length - 1)) * plotW);
+  const getY = (val) => padY + plotH - ((val - yMin) / (yMax - yMin)) * plotH;
+
+  ctx.beginPath();
+  let first = true;
+  for (let i = 0; i < samples.length; i += step) {
+    const x = getX(i);
+    const y = getY(samples[i][metric]);
+    if (first) {
+      ctx.moveTo(x, y);
+      first = false;
+    } else {
+      ctx.lineTo(x, y);
+    }
+  }
+  if ((samples.length - 1) % step !== 0) {
+    const lastIdx = samples.length - 1;
+    ctx.lineTo(getX(lastIdx), getY(samples[lastIdx][metric]));
+  }
+
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 1.8;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+
+  ctx.lineTo(padX + plotW, height);
+  ctx.lineTo(padX, height);
+  ctx.closePath();
+  const grad = ctx.createLinearGradient(0, 0, 0, height);
+  grad.addColorStop(0, "rgba(56, 189, 248, 0.25)");
+  grad.addColorStop(1, "rgba(56, 189, 248, 0.0)");
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Teken alle opvlieger-markeringen op hun exacte positie
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    if (!s.event) continue;
+    const x = getX(i);
+    const y = getY(s[metric]);
+    const color = s.event === "manual_hotflash" ? "#c084fc" : "#f97316";
+
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, padY);
+    ctx.lineTo(x, height - 4);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.arc(x, y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
   }
 }
 
@@ -1123,15 +1310,21 @@ intervalSelect.addEventListener("change", () => {
 });
 
 chartMetricSelect.addEventListener("change", drawChart);
+viewerMetricSelect.addEventListener("change", drawViewerChart);
+btnCloseViewer.addEventListener("click", closeSessionViewer);
 
 btnClearAll.addEventListener("click", async () => {
   if (confirm("Alle opgeslagen log-sessies op dit toestel verwijderen?")) {
+    closeSessionViewer();
     await clearAllSessions();
     await renderSessions();
   }
 });
 
-window.addEventListener("resize", drawChart);
+window.addEventListener("resize", () => {
+  drawChart();
+  drawViewerChart();
+});
 
 // Controleer Web Bluetooth ondersteuning
 if (!navigator.bluetooth) {

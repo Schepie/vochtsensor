@@ -155,6 +155,32 @@
       </div>
     </section>
 
+    <!-- Sessie-viewer (opgeslagen log bekijken) -->
+    <section id="sessionViewerCard" class="card hidden">
+      <div class="card-header">
+        <h2 id="viewerTitle">Sessie bekijken</h2>
+        <button id="btnCloseViewer" class="btn-small">Sluit</button>
+      </div>
+      <div id="viewerSummary" class="hotflash-status-row"></div>
+      <div class="card-header">
+        <span class="metric-label">Volledige sessie</span>
+        <select id="viewerMetricSelect" aria-label="Sessie grafiek grootheid">
+          <option value="us" selected>Geleidbaarheid (µS)</option>
+          <option value="mv">Spanning (mV)</option>
+          <option value="raw">ADC Raw</option>
+        </select>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="viewerChart" width="600" height="220"></canvas>
+      </div>
+      <div class="chart-footer">
+        <span id="viewerTimeStart">--</span>
+        <span id="viewerTimeMid">--</span>
+        <span id="viewerTimeEnd">--</span>
+      </div>
+      <div id="viewerEventsList" class="events-chips"></div>
+    </section>
+
     <!-- Opgeslagen Sessies -->
     <section class="card">
       <div class="card-header">
