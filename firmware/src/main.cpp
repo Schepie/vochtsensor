@@ -3,7 +3,7 @@
 #include <NimBLEDevice.h>
 #include <Update.h>
 
-static constexpr const char* FW_VERSION = "1.2.0";
+static constexpr const char* FW_VERSION = "1.2.1";
 
 // ============================================================================
 // Hardware configuratie — ESP32-S3-Zero + Grove GSR Sensor v1.2
@@ -20,9 +20,11 @@ static constexpr uint32_t MIN_INTERVAL_MS = 100;
 static constexpr uint32_t MAX_INTERVAL_MS = 60000;
 
 // ============================================================================
-// Lokale opslag configuratie (LittleFS in 4 MB Flash)
+// Lokale opslag configuratie (LittleFS in 4 MB Flash — 2-bestands ringbuffer)
 // ============================================================================
-static constexpr const char* LOG_FILE_PATH = "/gsr_log.bin";
+static constexpr const char* LOG_OLD_PATH = "/gsr_log_old.bin";
+static constexpr const char* LOG_CUR_PATH = "/gsr_log.bin";
+static constexpr size_t MAX_LOG_FILE_BYTES = 640 * 1024;   // ~22.7 uur per bestand (22.7-45.5 uur totaal)
 static constexpr size_t RAM_BUFFER_CAPACITY = 60;          // 60 samples (~1 min bij 1 Hz)
 static constexpr size_t FLASH_RESERVE_BYTES = 32 * 1024;   // 32 KB veiligheidsmarge
 
@@ -68,6 +70,7 @@ static volatile bool syncRequested = false;
 static volatile bool clearRequested = false;
 static volatile bool abortRequested = false;
 static bool syncInProgress = false;
+static uint8_t syncPhase = 0; // 0 = old file, 1 = current file
 static File syncFile;
 static uint32_t syncTotalRecords = 0;
 static uint32_t syncSentRecords = 0;
@@ -99,18 +102,45 @@ static uint32_t totalStoredRecords() {
     return flashRecordCount + static_cast<uint32_t>(ramBufferCount);
 }
 
-static void refreshFlashRecordCount() {
-    if (!fsReady || !LittleFS.exists(LOG_FILE_PATH)) {
-        flashRecordCount = 0;
-        return;
+static uint32_t fileRecordCount(const char* path) {
+    if (!fsReady || !LittleFS.exists(path)) {
+        return 0;
     }
-    File f = LittleFS.open(LOG_FILE_PATH, "r");
-    if (!f) {
-        flashRecordCount = 0;
-        return;
-    }
-    flashRecordCount = static_cast<uint32_t>(f.size() / sizeof(LogRecord));
+    File f = LittleFS.open(path, "r");
+    if (!f) return 0;
+    uint32_t count = static_cast<uint32_t>(f.size() / sizeof(LogRecord));
     f.close();
+    return count;
+}
+
+static size_t fileByteSize(const char* path) {
+    if (!fsReady || !LittleFS.exists(path)) {
+        return 0;
+    }
+    File f = LittleFS.open(path, "r");
+    if (!f) return 0;
+    size_t sz = f.size();
+    f.close();
+    return sz;
+}
+
+static void refreshFlashRecordCount() {
+    flashRecordCount = fileRecordCount(LOG_OLD_PATH) + fileRecordCount(LOG_CUR_PATH);
+}
+
+static void rotateLogFiles() {
+    if (!fsReady) return;
+    if (LittleFS.exists(LOG_OLD_PATH)) {
+        LittleFS.remove(LOG_OLD_PATH);
+    }
+    if (LittleFS.exists(LOG_CUR_PATH)) {
+        LittleFS.rename(LOG_CUR_PATH, LOG_OLD_PATH);
+    }
+    refreshFlashRecordCount();
+    if (Serial) {
+        Serial.printf("[FS] Logbestanden geroteerd (%lu oudste records behouden)\n",
+                      static_cast<unsigned long>(flashRecordCount));
+    }
 }
 
 static bool flushRamBufferToFlash() {
@@ -119,17 +149,17 @@ static bool flushRamBufferToFlash() {
     }
 
     size_t bytesToWrite = ramBufferCount * sizeof(LogRecord);
+    size_t curBytes = fileByteSize(LOG_CUR_PATH);
     size_t totalBytes = LittleFS.totalBytes();
     size_t usedBytes = LittleFS.usedBytes();
-    if (usedBytes + bytesToWrite + FLASH_RESERVE_BYTES > totalBytes) {
-        if (Serial) {
-            Serial.println("[FS] Flash vol — kan niet verder loggen totdat geheugen gewist wordt");
-        }
-        ramBufferCount = 0;
-        return false;
+
+    // Roteer zodra het huidige bestand vol is (~22.7 uur) of Flash bijna vol raakt
+    if (curBytes + bytesToWrite > MAX_LOG_FILE_BYTES ||
+        usedBytes + bytesToWrite + FLASH_RESERVE_BYTES > totalBytes) {
+        rotateLogFiles();
     }
 
-    File f = LittleFS.open(LOG_FILE_PATH, "a");
+    File f = LittleFS.open(LOG_CUR_PATH, "a");
     if (!f) {
         if (Serial) {
             Serial.println("[FS] Fout bij openen logbestand");
@@ -154,8 +184,9 @@ static void clearStoredLogs() {
         syncInProgress = false;
     }
     ramBufferCount = 0;
-    if (fsReady && LittleFS.exists(LOG_FILE_PATH)) {
-        LittleFS.remove(LOG_FILE_PATH);
+    if (fsReady) {
+        if (LittleFS.exists(LOG_OLD_PATH)) LittleFS.remove(LOG_OLD_PATH);
+        if (LittleFS.exists(LOG_CUR_PATH)) LittleFS.remove(LOG_CUR_PATH);
     }
     flashRecordCount = 0;
     if (Serial) {
@@ -301,8 +332,24 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
 };
 
 // ============================================================================
-// BLE Sync (streamt /gsr_log.bin over SYNC_CHAR_UUID)
+// BLE Sync (streamt eerst /gsr_log_old.bin, daarna /gsr_log.bin over SYNC_CHAR_UUID)
 // ============================================================================
+static bool openNextSyncFile() {
+    if (syncFile) syncFile.close();
+    while (syncPhase <= 1) {
+        const char* path = (syncPhase == 0) ? LOG_OLD_PATH : LOG_CUR_PATH;
+        syncPhase++;
+        if (LittleFS.exists(path)) {
+            syncFile = LittleFS.open(path, "r");
+            if (syncFile && syncFile.size() >= sizeof(LogRecord)) {
+                return true;
+            }
+            if (syncFile) syncFile.close();
+        }
+    }
+    return false;
+}
+
 static void startBleSync() {
     if (!deviceConnected) return;
 
@@ -328,16 +375,8 @@ static void startBleSync() {
     pSyncChar->notify();
     delay(20);
 
-    if (totalRecs == 0 || !LittleFS.exists(LOG_FILE_PATH)) {
-        const uint8_t endMarker[4] = {'E', 'N', 'D', '!'};
-        pSyncChar->setValue(endMarker, sizeof(endMarker));
-        pSyncChar->notify();
-        pServer->updateConnParams(activeConnHandle, 40, 80, 0, 400);
-        return;
-    }
-
-    syncFile = LittleFS.open(LOG_FILE_PATH, "r");
-    if (!syncFile) {
+    syncPhase = 0;
+    if (totalRecs == 0 || !openNextSyncFile()) {
         const uint8_t endMarker[4] = {'E', 'N', 'D', '!'};
         pSyncChar->setValue(endMarker, sizeof(endMarker));
         pSyncChar->notify();
@@ -377,8 +416,7 @@ static void stepBleSync() {
             pSyncChar->notify();
             syncSentRecords += static_cast<uint32_t>(validBytes / sizeof(LogRecord));
             delay(15);
-        } else {
-            syncFile.close();
+        } else if (!openNextSyncFile()) {
             syncInProgress = false;
             delay(20);
             const uint8_t endMarker[4] = {'E', 'N', 'D', '!'};

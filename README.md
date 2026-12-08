@@ -72,7 +72,7 @@ pio device monitor
   - `SYNC`: start binaire download van `/gsr_log.bin`
   - `CLEAR`: wis lokaal Flash-geheugen op de ESP32
 - **Sync Characteristic (Notify):** `d4b9483e-36e1-4688-b7f5-ea07361b26aa`
-  - Streamt opgeslagen 8-byte records (`tsSec`, `raw`, `mv`) met `"GSR1"` header en `"END!"` footer (~49 uur capaciteit in 1,44 MB LittleFS bij 1 Hz).
+  - Streamt opgeslagen 8-byte records (`tsSec`, `raw`, `mv`) met `"GSR1"` header en `"END!"` footer. Gebruikt automatische 2-bestands rotatie (~640 KB per bestand) zodat altijd de meest recente **22,7 tot 45,5 uur** bewaard blijven zonder dat het geheugen vastloopt.
 - **OTA Characteristic (Write / Notify):** `e5c0483e-36e1-4688-b7f5-ea07361b26ab`
   - Draadloze firmware-update via BLE (`OTA_BEGIN:<size>`, binaire chunks, `OTA_END`, `OTA_ABORT`).
 
